@@ -75,6 +75,7 @@ from termcolor import colored
 from torch import Tensor, nn
 from tqdm import trange
 
+from lerobot.policies.pi0.interleave import INTERLEAVE_IMAGES, INTERLEAVE_MASK, InterleaveBank, eval_interleave_inputs
 from lerobot.configs import FeatureType, PolicyFeature, parser
 from lerobot.configs.eval import EvalPipelineConfig
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
@@ -174,6 +175,17 @@ def _build_raw_frame(
     return frame
 
 
+_INTERLEAVE_BANK = None
+
+
+def _interleave_bank():
+    """Crop bank for interleaved prompts (None unless LEROBOT_INTERLEAVE_SPECS is set); loaded once per process."""
+    global _INTERLEAVE_BANK
+    if _INTERLEAVE_BANK is None and os.environ.get("LEROBOT_INTERLEAVE_SPECS"):
+        _INTERLEAVE_BANK = InterleaveBank.from_env()
+    return _INTERLEAVE_BANK
+
+
 def rollout(
     env: gym.vector.VectorEnv,
     policy: PreTrainedPolicy,
@@ -245,6 +257,18 @@ def rollout(
     observation, info = env.reset(seed=seeds, options={NEW_ROLLOUT_OPTION: True})
     if render_callback is not None:
         render_callback(env)
+
+    # Interleaved prompts: one crop set per sub-env for the whole episode. The crop shows the referents in the scene of
+    # init state (used init + LEROBOT_INTERLEAVE_OFFSET) % 50, never the scene being executed (see policies/pi0/interleave.py).
+    interleave_inputs = None
+    _bank = _interleave_bank()
+    if _bank is not None:
+        used_init = [i - s for i, s in zip(env.call("init_state_id"), env.call("_reset_stride"), strict=True)]
+        interleave_inputs = eval_interleave_inputs(
+            _bank, list(env.call("task_suite_name")), list(env.call("task_id")), used_init,
+            int(os.environ.get("LEROBOT_INTERLEAVE_OFFSET", "25")),
+            instructions=list(env.call("task_description")),
+        )
 
     # Raw robot state (env frame) per step, for trajectory dumps (see `trajectories_dir` in eval_policy).
     all_robot_states: list[dict[str, np.ndarray]] = []
@@ -335,6 +359,12 @@ def rollout(
                     observation["task"] = list(env.call("task"))
                 except (AttributeError, NotImplementedError):
                     observation["task"] = [""] * env.num_envs
+
+            # Interleaved-WAM: interleaved prompt + crops (pi0 interleave=True), opt-in via LEROBOT_INTERLEAVE_SPECS.
+            if interleave_inputs is not None:
+                observation["task"] = list(interleave_inputs[0])
+                observation[INTERLEAVE_IMAGES] = interleave_inputs[1]
+                observation[INTERLEAVE_MASK] = interleave_inputs[2]
 
             # Apply environment-specific preprocessing (e.g., LiberoProcessorStep for LIBERO)
             observation = env_preprocessor(observation)

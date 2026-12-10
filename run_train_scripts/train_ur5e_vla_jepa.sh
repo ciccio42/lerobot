@@ -52,16 +52,28 @@ DATASET_REPO_ID=${DATASET_REPO_ID:-local/ur5e_pick_place_delta_all}
 DATASET_ROOT=${DATASET_ROOT:-/mnt/beegfs/frosa/Multi-Task-LFD-Framework/repo/open_x_embodiment/datasets/ur5e_pick_place_delta_all_lerobot}
 PRETRAINED_PATH=${PRETRAINED_PATH:-lerobot/VLA-JEPA-Pretrain}
 JOB_NAME=${JOB_NAME:-ur5e_vla_jepa}
+# Encode the world-model context causally instead of the leaky shared pass (#4153/#4381, pulled
+# in by the upstream sync). Only applies on a fresh start: a resumed run's saved config already
+# has whatever value this was launched with baked in.
+CAUSAL_WORLD_MODEL_CONTEXT=${CAUSAL_WORLD_MODEL_CONTEXT:-false}
 OUTPUT_DIR=${OUTPUT_DIR:-outputs/${JOB_NAME}}
 STEPS=${STEPS:-8000}
 SAVE_FREQ=${SAVE_FREQ:-500}
 BATCH_SIZE=${BATCH_SIZE:-4}
 NUM_PROCESSES=${NUM_PROCESSES:-4}
 NUM_WORKERS=${NUM_WORKERS:-8}
+# Only applies on a fresh start, same as CAUSAL_WORLD_MODEL_CONTEXT above -- used to check
+# whether a scenario's result is training-seed variance rather than a real regression.
+SEED=${SEED:-1000}
 
 export HF_HOME=${HF_HOME:-/mnt/beegfs/frosa/checkpoint_save_folder/checkpoint_save_folder}
 export HUGGINGFACE_HUB_CACHE=${HUGGINGFACE_HUB_CACHE:-"${HF_HOME}/hub"}
 mkdir -p "${HUGGINGFACE_HUB_CACHE}"
+# wandb's local run data (~/.local/share/wandb by default) otherwise fills the 200G home
+# quota over a multi-day training chain and breaks SLURM's TaskProlog for every user on the
+# cluster, not just new jobs of ours -- route it to beegfs instead.
+export WANDB_DIR=${WANDB_DIR:-/mnt/beegfs/frosa/cache/wandb}
+mkdir -p "${WANDB_DIR}"
 
 # Every resume reloads the base/checkpoint weights from scratch, each time re-emitting
 # transformers' `tqdm(..., desc="Loading weights")` bar (src: core_model_loading.py) into the
@@ -108,7 +120,9 @@ else
     --policy.repo_id=local/ur5e_vla_jepa_finetune
     --policy.device=cuda
     --policy.reinit_modules='["model.action_model.action_encoder", "model.action_model.action_decoder", "model.action_model.state_encoder"]'
+    --policy.causal_world_model_context="${CAUSAL_WORLD_MODEL_CONTEXT}"
     --policy.push_to_hub=false
+    --seed="${SEED}"
     --rename_map='{"observation.images.front":"observation.images.exterior_1_left","observation.images.gripper":"observation.images.exterior_2_left"}'
     --output_dir="${OUTPUT_DIR}"
     --job_name="${JOB_NAME}"
@@ -116,7 +130,7 @@ else
     --batch_size="${BATCH_SIZE}"
     --num_workers="${NUM_WORKERS}"
     --log_freq=20
-    --eval_freq=-1
+    --env_eval_freq=-1
     --save_checkpoint=true
     --save_freq="${SAVE_FREQ}"
     --wandb.enable=true

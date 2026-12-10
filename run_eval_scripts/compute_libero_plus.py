@@ -13,6 +13,7 @@ import csv
 import glob
 import json
 import os
+import pickle
 
 from libero.libero import benchmark
 
@@ -31,12 +32,20 @@ def main():
         for model in sorted(os.listdir(ROOT)):
             if model in ("slurm", "smoke") or not os.path.isdir(os.path.join(ROOT, model)):
                 continue
-            for f in sorted(glob.glob(os.path.join(ROOT, model, suite, "*", "eval_info.json"))):
-                for t in json.load(open(f))["per_task"]:
-                    tid = int(t["task_id"])
+            for shard in sorted(glob.glob(os.path.join(ROOT, model, suite, "*"))):
+                f = os.path.join(shard, "eval_info.json")
+                if os.path.exists(f):  # complete shard
+                    results = [(int(t["task_id"]), t["metrics"]["successes"]) for t in json.load(open(f))["per_task"]]
+                else:  # shard that hit the walltime / failed: the per-episode pickles of the finished variants
+                    results = []
+                    for d in sorted(glob.glob(os.path.join(shard, "trajectories", f"{suite}_*"))):
+                        eps = [pickle.load(open(p, "rb"))["success"] for p in sorted(glob.glob(os.path.join(d, "*.pkl")))]
+                        if eps:
+                            results.append((int(d.rsplit("_", 1)[1]), eps))
+                for tid, successes in results:
                     name = task_suite.get_task(tid).name
                     meta = by_name.get(name, {})
-                    for success in t["metrics"]["successes"]:
+                    for success in successes:
                         rows.append({"model": model, "suite": suite, "task_id": tid, "name": name,
                                      "category": meta.get("category", "unknown"),
                                      "difficulty": meta.get("difficulty_level", -1), "success": int(success)})
@@ -47,7 +56,7 @@ def main():
             k = tuple(r[x] for x in keys)
             acc[k][0] += r["success"]
             acc[k][1] += 1
-        return {" | ".join(map(str, k)): {"success_rate": round(100 * s / n, 2), "n": n} for k, (s, n) in sorted(acc.items())}
+        return {" | ".join(map(str, k)): {"success_rate": round(100 * s / n, 2), "n": n} for k, (s, n) in sorted(acc.items(), key=lambda kv: tuple(str(x) for x in kv[0]))}
 
     summary = {
         "overall": rate(["model"]),
@@ -61,7 +70,7 @@ def main():
         w = csv.DictWriter(fh, fieldnames=list(rows[0]) if rows else ["model"])
         w.writeheader()
         w.writerows(rows)
-    for section in ["overall", "per_suite", "per_category"]:
+    for section in ["overall", "per_suite", "per_category", "per_difficulty"]:
         print(f"== {section}")
         for k, v in summary[section].items():
             print(f"  {k:45s} {v['success_rate']:6.2f}%  (n={v['n']})")

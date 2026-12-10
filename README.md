@@ -1,3 +1,5 @@
+> **Fork `ciccio42/lerobot` (progetto Interleaved-WAM):** installazione sul cluster, valutazione su LIBERO / LIBERO-PRO / LIBERO-Plus e training di π0 interleaved sono descritti in [README_FORK.md](README_FORK.md).
+
 <p align="center">
   <img alt="LeRobot, Hugging Face Robotics Library" src="./media/readme/lerobot-logo-thumbnail.png" width="100%">
 </p>

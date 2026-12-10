@@ -105,10 +105,24 @@ class PI0Config(PreTrainedConfig):
     tokenizer_max_length: int = 48  # see openpi `__post_init__`
     text_tokenizer_name: str = "google/paligemma-3b-pt-224"
 
+    # Interleaved image-text prompts (Interleaved-WAM; see interleave.py). The task text is an interleaved template whose
+    # "<image>" placeholders are expanded to `interleave_num_image_tokens` image tokens and filled with the SigLIP
+    # embeddings of `observation.interleave_images`. Needs tokenizer_max_length >= text + max_images * 256
+    # (e.g. 1200); prompts are then padded to the longest in the batch, not to tokenizer_max_length.
+    interleave: bool = False
+    interleave_max_images: int = 4
+    interleave_num_image_tokens: int = 256
+    interleave_image_token_id: int = 257152  # PaliGemma "<image>"
+
     def __post_init__(self):
         super().__post_init__()
 
         # Validate configuration
+        if self.interleave and self.tokenizer_max_length < 64 + self.interleave_max_images * self.interleave_num_image_tokens:
+            raise ValueError(
+                f"interleave=True needs tokenizer_max_length >= {64 + self.interleave_max_images * self.interleave_num_image_tokens}"
+                f" (got {self.tokenizer_max_length})"
+            )
         if self.n_action_steps > self.chunk_size:
             raise ValueError(
                 f"n_action_steps ({self.n_action_steps}) cannot be greater than chunk_size ({self.chunk_size})"

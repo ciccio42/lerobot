@@ -13,6 +13,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import os
 import logging
 import math
 from pprint import pformat
@@ -218,6 +219,14 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | StreamingLeRobotD
             dataset.meta.stats.setdefault(key, {})
             for stats_type, stats in IMAGENET_STATS.items():
                 dataset.meta.stats[key][stats_type] = torch.tensor(stats, dtype=torch.float32)
+
+    # Interleaved-WAM: interleaved image-text prompts (pi0 interleave=True). Opt-in via LEROBOT_INTERLEAVE_SPECS.
+    if os.environ.get("LEROBOT_INTERLEAVE_SPECS"):
+        from lerobot.policies.pi0.interleave import InterleaveBank, InterleaveDatasetWrapper
+
+        bank = InterleaveBank.from_env()
+        dataset = InterleaveDatasetWrapper(dataset, bank, seed=int(os.environ.get("LEROBOT_INTERLEAVE_SEED", "0")))
+        logging.info(f"Interleaved prompts ON: specs {os.environ['LEROBOT_INTERLEAVE_SPECS']}, crops {bank.crops_dir}")
 
     return dataset
 

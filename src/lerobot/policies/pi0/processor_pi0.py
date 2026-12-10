@@ -33,6 +33,7 @@ from lerobot.processor import (
 )
 
 from .configuration_pi0 import PI0Config
+from .interleave import Pi0InterleaveExpandProcessor
 
 
 @ProcessorStepRegistry.register(name="pi0_new_line_processor")
@@ -137,11 +138,17 @@ def make_pi0_pre_post_processors(
         steps.rename_observations,  # To mimic the same processor as pretrained one
         steps.add_batch_dim,
         Pi0NewLineProcessor(),  # Add newlines before tokenization for PaliGemma
+        *(
+            [Pi0InterleaveExpandProcessor(num_image_tokens=config.interleave_num_image_tokens)]
+            if config.interleave
+            else []
+        ),
         TokenizerProcessorStep(
             tokenizer_name=config.text_tokenizer_name,
             max_length=config.tokenizer_max_length,
             padding_side="right",
-            padding="max_length",
+            # interleaved prompts are long (up to max_images * 256 image tokens): pad to the batch's longest prompt
+            padding="longest" if config.interleave else "max_length",
         ),
         steps.to_device,
         relative_step,

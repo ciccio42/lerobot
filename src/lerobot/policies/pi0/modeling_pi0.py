@@ -72,6 +72,7 @@ from ..common.vla_utils import (
 from ..pretrained import PreTrainedPolicy, RTCActionSelectKwargs, T
 from ..rtc.modeling_rtc import RTCProcessor
 from .configuration_pi0 import DEFAULT_IMAGE_SIZE, PI0Config
+from .interleave import INTERLEAVE_IMAGES, INTERLEAVE_MASK, insert_interleave_embeddings
 
 
 # Define the complete layer computation function for gradient checkpointing
@@ -511,9 +512,12 @@ class PI0Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         return list(torch.chunk(batched, len(images), dim=0))
 
     def embed_prefix(
-        self, images, img_masks, lang_tokens, lang_masks
+        self, images, img_masks, lang_tokens, lang_masks, interleave=None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Embed images with SigLIP and language tokens with embedding layer."""
+        """Embed images with SigLIP and language tokens with embedding layer.
+
+        interleave: optional (crops (B, K, 3, H, W) in [-1, 1], mask (B, K)) -- the SigLIP embeddings of the valid crops
+        replace the language embeddings at the "<image>" token positions of the prompt (see interleave.py)."""
         embs = []
         pad_masks = []
         att_masks = []
@@ -531,7 +535,25 @@ class PI0Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             lang_emb = self.paligemma_with_expert.embed_language_tokens(lang_tokens)
             return lang_emb
 
-        lang_emb = self._apply_checkpoint(lang_embed_func, lang_tokens)
+        if interleave is not None:
+            # the PaliGemma "<image>" id (257152) is outside pi0's 257152-row embedding table: embed a valid id (0) at
+            # those positions; they are overwritten by the crop embeddings right after
+            lang_emb = self._apply_checkpoint(
+                lang_embed_func,
+                torch.where(lang_tokens == self.config.interleave_image_token_id, torch.zeros_like(lang_tokens), lang_tokens),
+            )
+        else:
+            lang_emb = self._apply_checkpoint(lang_embed_func, lang_tokens)
+        if interleave is not None:
+            crops, crop_mask = interleave
+            valid = crops[crop_mask]  # (n_valid, 3, H, W)
+            if valid.shape[0] > 0:
+                crop_embs = self._apply_checkpoint(self.paligemma_with_expert.embed_image, valid)
+            else:
+                crop_embs = lang_emb.new_zeros(0, self.config.interleave_num_image_tokens, lang_emb.shape[-1])
+            lang_emb = insert_interleave_embeddings(
+                lang_emb, lang_tokens, crop_embs, crop_mask, self.config.interleave_image_token_id
+            )
         embs.append(lang_emb)
         pad_masks.append(lang_masks)
 
@@ -610,12 +632,14 @@ class PI0Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         return embs, pad_masks, att_masks, adarms_cond
 
-    def forward(self, images, img_masks, lang_tokens, lang_masks, state, actions, noise, time) -> Tensor:
+    def forward(
+        self, images, img_masks, lang_tokens, lang_masks, state, actions, noise, time, interleave=None
+    ) -> Tensor:
         """Do a full training forward pass and compute the loss."""
         x_t, u_t, _ = make_flow_matching_inputs(actions, noise, time, convention=FlowConvention.NOISE_AT_ONE)
 
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
-            images, img_masks, lang_tokens, lang_masks
+            images, img_masks, lang_tokens, lang_masks, interleave=interleave
         )
         suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(state, x_t, time)
 
@@ -669,6 +693,7 @@ class PI0Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         state,
         noise=None,
         num_steps=None,
+        interleave=None,
         **kwargs: Unpack[RTCActionSelectKwargs],
     ) -> Tensor:
         """Do a full inference forward and compute the action."""
@@ -688,7 +713,7 @@ class PI0Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             noise = self.sample_noise(actions_shape, device)
 
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
-            images, img_masks, lang_tokens, lang_masks
+            images, img_masks, lang_tokens, lang_masks, interleave=interleave
         )
         prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
         prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
@@ -1064,6 +1089,22 @@ class PI0Policy(PreTrainedPolicy):
 
         return images, img_masks
 
+    def _prepare_interleave(self, batch):
+        """(crops in [-1, 1] at image_resolution, mask) for the interleaved prompt, or None (interleave off)."""
+        if not self.config.interleave:
+            return None
+        if INTERLEAVE_IMAGES not in batch:
+            raise ValueError(f"interleave=True but the batch has no {INTERLEAVE_IMAGES} (set LEROBOT_INTERLEAVE_SPECS)")
+        device = next(self.parameters()).device
+        crops = batch[INTERLEAVE_IMAGES].to(device=device, dtype=torch.float32)  # (B, K, 3, H, W) in [0, 1]
+        mask = batch[INTERLEAVE_MASK].to(device=device, dtype=torch.bool)
+        b, k = crops.shape[:2]
+        flat = crops.reshape(b * k, *crops.shape[2:]).permute(0, 2, 3, 1)  # -> (BK, H, W, C)
+        if tuple(flat.shape[1:3]) != tuple(self.config.image_resolution):
+            flat = resize_with_pad_torch(flat, *self.config.image_resolution)
+        flat = (flat * 2.0 - 1.0).permute(0, 3, 1, 2)
+        return flat.reshape(b, k, *flat.shape[1:]), mask
+
     def prepare_state(self, batch):
         """Pad state"""
         state = pad_vector(batch[OBS_STATE], self.config.max_state_dim)
@@ -1104,7 +1145,9 @@ class PI0Policy(PreTrainedPolicy):
         state = self.prepare_state(batch)
 
         # Sample actions using the model (pass through RTC kwargs)
-        actions = self.model.sample_actions(images, img_masks, lang_tokens, lang_masks, state, **kwargs)
+        actions = self.model.sample_actions(
+            images, img_masks, lang_tokens, lang_masks, state, interleave=self._prepare_interleave(batch), **kwargs
+        )
 
         # Unpad actions to actual action dimension
         if self.config.output_features is None:
@@ -1133,7 +1176,10 @@ class PI0Policy(PreTrainedPolicy):
         time = self.model.sample_time(actions.shape[0], actions.device)
 
         # Compute loss
-        losses = self.model.forward(images, img_masks, lang_tokens, lang_masks, state, actions, noise, time)
+        losses = self.model.forward(
+            images, img_masks, lang_tokens, lang_masks, state, actions, noise, time,
+            interleave=self._prepare_interleave(batch),
+        )
 
         # Truncate losses to actual action dimensions
         if self.config.output_features is None:

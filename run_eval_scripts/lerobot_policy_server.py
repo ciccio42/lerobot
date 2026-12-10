@@ -23,6 +23,74 @@ app = Flask(__name__)
 STATE = {}
 
 
+class DemoCaptionSwap:
+    """PROVOLA captioning variant: replace the GT instruction with the Cosmos caption of a held-out human demo.
+
+    Enabled by DEMO_CAPTION_DIR=<feature dir> (analysis/cosmos_demo_features/features/{fps4,baseline_fps4}),
+    whose task_XX_trajNNN.npz files hold the greedy Cosmos-Reason2 caption. Same split as the demo banks:
+    per task, the last DEMO_CAPTION_NUM_EVAL (8) files sorted by name, used in rotation, one per episode.
+    The swap is logged to <dir of DEMO_CAPTION_LOG>/captions.jsonl if DEMO_CAPTION_LOG is set.
+    """
+
+    # Optional rule-based rewrite of the caption into the training-instruction template (DEMO_CAPTION_REWRITE=1).
+    # Uses only what the caption says (colour word + bin number), never the GT task: recognition errors are kept,
+    # only the wording mismatch ("object"/"2 bin" vs "box"/"second bin") is removed. Unparsable captions stay raw.
+    _REWRITE_RE = None
+    _ORDINALS = {"1": "first", "2": "second", "3": "third", "4": "fourth", "1st": "first", "2nd": "second",
+                 "3rd": "third", "4th": "fourth", "first": "first", "second": "second", "third": "third",
+                 "fourth": "fourth"}
+
+    @classmethod
+    def rewrite(cls, caption: str) -> str:
+        import re
+
+        if cls._REWRITE_RE is None:
+            cls._REWRITE_RE = re.compile(r"\b(green|yellow|blue|red)\b.*?\b(first|second|third|fourth|1st|2nd|3rd|4th|[1-4])\b\s*bin", re.I)
+        m = cls._REWRITE_RE.search(caption)
+        if not m:
+            return caption
+        return f"Pick the {m.group(1).lower()} box and place it into the {cls._ORDINALS[m.group(2).lower()]} bin"
+
+    def __init__(self, root: str, task_map_path: str, num_eval: int = 8, log_path: str | None = None,
+                 rewrite: bool = False):
+        import glob
+        import json
+
+        from lerobot.policies.vla_jepa.demo_bank import normalize_instruction
+
+        self._norm = normalize_instruction
+        self.task_map = {normalize_instruction(k): v for k, v in json.load(open(task_map_path)).items()}
+        self.captions = {}
+        for folder in sorted(set(self.task_map.values())):
+            files = sorted(glob.glob(f"{root}/{folder}_traj*.npz"))[-num_eval:]
+            self.captions[folder] = [(os.path.basename(f), str(np.load(f)["caption"])) for f in files]
+        self.counters, self.current, self.log_path, self.episode = {}, None, log_path, 0
+        self.do_rewrite = rewrite
+
+    def __call__(self, instruction: str, reset: bool) -> str:
+        if reset or self.current is None or self.current[0] != instruction:
+            folder = self.task_map[self._norm(instruction)]
+            k = self.counters.get(folder, 0)
+            self.counters[folder] = k + 1
+            name, raw = self.captions[folder][k % len(self.captions[folder])]
+            caption = self.rewrite(raw) if self.do_rewrite else raw
+            self.current = (instruction, caption)
+            self.episode += 1
+            print(f"[DEMO_CAPTION] {instruction!r} -> {caption!r} ({name})", flush=True)
+            if self.log_path:
+                import json
+
+                os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
+                with open(self.log_path, "a") as f:
+                    f.write(json.dumps({"episode": self.episode, "instruction": instruction, "demo": name,
+                                        "caption": caption, "raw_caption": raw}) + "\n")
+        return self.current[1]
+
+
+DEFAULT_TASK_MAP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "run_train_scripts",
+                                "demo_task_maps", "ur5e_pick_place_human.json")
+
+
 def decode_image(b64_png: str) -> np.ndarray:
     return np.array(Image.open(io.BytesIO(base64.b64decode(b64_png))).convert("RGB"))
 
@@ -43,7 +111,10 @@ def predict():
     if payload.get("reset"):
         STATE["policy"].reset()
 
-    batch = {"task": [payload["task_description"]]}
+    task = payload["task_description"]
+    if STATE.get("caption_swap") is not None:
+        task = STATE["caption_swap"](task, bool(payload.get("reset")))
+    batch = {"task": [task]}
     for key, b64_png in payload["images"].items():
         img = decode_image(b64_png)  # HWC uint8
         t = torch.from_numpy(img).permute(2, 0, 1).float() / 255.0
@@ -148,6 +219,12 @@ def main():
         policy_type=cfg.type,
         gripper_dim=getattr(cfg, "gripper_dim", 6),
         flip_gripper_sign=flip_gripper_sign,
+        caption_swap=(DemoCaptionSwap(os.environ["DEMO_CAPTION_DIR"],
+                                      os.environ.get("DEMO_CAPTION_TASK_MAP", DEFAULT_TASK_MAP),
+                                      int(os.environ.get("DEMO_CAPTION_NUM_EVAL", 8)),
+                                      os.environ.get("DEMO_CAPTION_LOG"),
+                                      os.environ.get("DEMO_CAPTION_REWRITE", "0") == "1")
+                      if os.environ.get("DEMO_CAPTION_DIR") else None),
     )
     print(f"LeRobot policy server ready on port {args.port} (policy_path={args.policy_path})")
     app.run(host="127.0.0.1", port=args.port, threaded=False)

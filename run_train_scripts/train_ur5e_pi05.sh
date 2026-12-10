@@ -56,6 +56,11 @@ FOLLOWUP_SCRIPT=${FOLLOWUP_SCRIPT:-}
 
 export HF_HOME=${HF_HOME:-/mnt/beegfs/frosa/checkpoint_save_folder/checkpoint_save_folder}
 export HUGGINGFACE_HUB_CACHE=${HUGGINGFACE_HUB_CACHE:-"${HF_HOME}/hub"}
+# wandb's local run data (~/.local/share/wandb by default) otherwise fills the 200G home
+# quota over a multi-day training chain and breaks SLURM's TaskProlog for every user on the
+# cluster, not just new jobs of ours -- route it to beegfs instead.
+export WANDB_DIR=${WANDB_DIR:-/mnt/beegfs/frosa/cache/wandb}
+mkdir -p "${WANDB_DIR}"
 mkdir -p "${HUGGINGFACE_HUB_CACHE}"
 export HF_HUB_DISABLE_PROGRESS_BARS=1
 # Everything needed (lerobot/pi05_base, google/paligemma-3b-pt-224 tokenizer) is already in the
@@ -109,7 +114,7 @@ else
     --batch_size="${BATCH_SIZE}"
     --num_workers="${NUM_WORKERS}"
     --log_freq=20
-    --eval_freq=-1
+    --env_eval_freq=-1
     --save_checkpoint=true
     --save_freq="${SAVE_FREQ}"
     --wandb.enable=true

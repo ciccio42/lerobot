@@ -125,3 +125,59 @@ class DemoVideoBank:
         self.last_sample = {"video": str(path), "task_folder": folder, "frame_indices": idx.tolist()}
         effective_fps = self.num_frames / (len(video) / fps)
         return video[idx], effective_fps
+
+
+class CosmosFeatureBank:
+    """Pre-extracted frozen Cosmos-Reason2 demo features (analysis/cosmos_demo_features), indexed by task.
+
+    Layout: ``<root>/task_XX_trajNNN.npz`` with the array ``feature_key`` [max_len, D] (zero-padded) and
+    ``n_ans`` (valid rows). Same split as DemoVideoBank: per task, files sorted by name, the last
+    ``num_eval_per_task`` are held out for evaluation. ``sample`` returns (features [max_len, D] float16,
+    number of valid rows), which VLAJEPAModel._encode_demos turns into adapter inputs.
+    """
+
+    def __init__(self, root: str | Path, task_map_path: str | Path, feature_key: str, num_eval_per_task: int = 8) -> None:
+        self.root = Path(root)
+        self.feature_key = feature_key
+        self._eval_counters: dict[str, int] = {}
+        self.last_sample: dict | None = None
+        with open(task_map_path) as f:
+            raw_map = json.load(f)
+        self.task_map = {normalize_instruction(k): v for k, v in raw_map.items()}
+        self.train_feats: dict[str, list[tuple[np.ndarray, int, str]]] = {}
+        self.eval_feats: dict[str, list[tuple[np.ndarray, int, str]]] = {}
+        for folder in sorted(set(self.task_map.values())):
+            files = sorted(self.root.glob(f"{folder}_traj*.npz"))
+            if len(files) <= num_eval_per_task:
+                raise ValueError(f"{self.root}: {len(files)} feature files for {folder}, need > {num_eval_per_task}.")
+            items = []
+            for p in files:
+                with np.load(p) as z:
+                    items.append((z[feature_key].astype(np.float16), int(z["n_ans"]), p.name))
+            split = len(items) - num_eval_per_task
+            self.train_feats[folder] = items[:split]
+            self.eval_feats[folder] = items[split:]
+
+    def task_folder(self, instruction: str) -> str:
+        key = normalize_instruction(instruction)
+        if key not in self.task_map:
+            raise KeyError(f"No demo task mapped to instruction {instruction!r} (check demo_task_map_path).")
+        return self.task_map[key]
+
+    def train_matrix(self, folders: list[str]) -> np.ndarray:
+        """All valid feature rows of the training demos of `folders` (for the standardisation stats)."""
+        return np.concatenate([f[:n].astype(np.float32) for folder in folders for f, n, _ in self.train_feats[folder]])
+
+    def sample(self, instruction: str, training: bool, rng: np.random.Generator | None = None) -> tuple[np.ndarray, int]:
+        folder = self.task_folder(instruction)
+        if training:
+            rng = rng if rng is not None else np.random.default_rng()
+            items = self.train_feats[folder]
+            feats, n, name = items[rng.integers(len(items))]
+        else:
+            items = self.eval_feats[folder]
+            count = self._eval_counters.get(folder, 0)
+            self._eval_counters[folder] = count + 1
+            feats, n, name = items[count % len(items)]
+        self.last_sample = {"video": name, "task_folder": folder}
+        return feats, n

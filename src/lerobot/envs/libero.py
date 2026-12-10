@@ -88,6 +88,13 @@ def get_task_init_states(task_suite: Any, i: int, is_libero_plus: bool = False) 
     return torch.load(init_states_path, weights_only=False)  # nosec B614
 
 
+def _language_from_bddl(bddl_file: str) -> str | None:
+    """Return the instruction in the `(:language ...)` block of a BDDL file, or None if absent."""
+    with open(bddl_file) as f:
+        match = re.search(r"\(:language\s*(.*?)\)", f.read(), flags=re.S)
+    return " ".join(match.group(1).split()) if match else None
+
+
 def get_libero_dummy_action():
     """Get dummy/no-op action, used to roll out the simulation while the robot does nothing."""
     return [0, 0, 0, 0, 0, 0, -1]
@@ -139,6 +146,7 @@ class LiberoEnv(gym.Env):
         if not hard_reset and not init_states:
             raise ValueError("hard_reset=False requires init_states=True")
         self.task_id = task_id
+        self.task_suite_name = task_suite_name  # used by interleaved prompts (crop bank lookup)
         self.is_libero_plus = is_libero_plus
         self.change_spawn = change_spawn
         self.spawn_train_distribution = spawn_train_distribution
@@ -186,6 +194,10 @@ class LiberoEnv(gym.Env):
         self._task_bddl_file = os.path.join(
             get_libero_path("bddl_files"), task.problem_folder, task.bddl_file
         )
+        # LIBERO-PRO language/task perturbations rewrite only the BDDL `(:language ...)` block and keep
+        # the original file name, while `task.language` is parsed from the file name. Opt-in override.
+        if os.environ.get("LIBERO_LANGUAGE_FROM_BDDL") == "1":
+            self.task_description = _language_from_bddl(self._task_bddl_file) or self.task_description
         self._env: OffScreenRenderEnv | None = (
             None  # deferred — created on first reset() inside the worker subprocess
         )

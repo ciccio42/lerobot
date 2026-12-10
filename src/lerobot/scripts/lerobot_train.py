@@ -29,7 +29,9 @@ torchrun --nproc-per-node=8 $(which lerobot-train) \
 """
 
 import dataclasses
+import faulthandler
 import logging
+import signal
 import sys
 import time
 from collections.abc import Iterator
@@ -42,6 +44,9 @@ if TYPE_CHECKING:
 
 import torch
 from termcolor import colored
+
+# `kill -USR1 <pid>` dumps every thread's Python stack to stderr (startup-hang diagnosis, train_libero_pi0.sh)
+faulthandler.register(signal.SIGUSR1, all_threads=True)
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 from tqdm import tqdm
@@ -737,6 +742,13 @@ def train(cfg: TrainPipelineConfig) -> None:
             pretrained_revision=active_cfg.pretrained_revision,
             **processor_kwargs,
         )
+
+    # Interleaved-WAM: the processor loaded from pretrained_path (pi0_base) lacks the interleave expand step
+    if getattr(active_cfg, "interleave", False):
+        from lerobot.policies.pi0.interleave import ensure_interleave_preprocessor
+
+        if ensure_interleave_preprocessor(preprocessor, active_cfg) and is_main_process():
+            logging.info(f"Interleave: preprocessor steps {[type(s).__name__ for s in preprocessor.steps]}")
 
     image_augmentation = _make_image_augmentation(cfg, dataset, device, accelerator.process_index)
     if image_augmentation is not None and is_main_process():

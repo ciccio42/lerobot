@@ -55,10 +55,19 @@ SAVE_FREQ=${SAVE_FREQ:-500}
 BATCH_SIZE=${BATCH_SIZE:-8}
 NUM_PROCESSES=${NUM_PROCESSES:-4}
 NUM_WORKERS=${NUM_WORKERS:-8}
+# Override to false when wandb auth is broken (confirmed 2026-11-21: fresh runs failing with
+# wandb.errors.errors.CommError: returned error 401 on wandb.init(), independent of dataset/
+# scenario) so a training run isn't blocked entirely by a logging-only dependency.
+WANDB_ENABLE=${WANDB_ENABLE:-true}
 
 export HF_HOME=${HF_HOME:-/mnt/beegfs/frosa/checkpoint_save_folder/checkpoint_save_folder}
 export HUGGINGFACE_HUB_CACHE=${HUGGINGFACE_HUB_CACHE:-"${HF_HOME}/hub"}
 mkdir -p "${HUGGINGFACE_HUB_CACHE}"
+# wandb's local run data (~/.local/share/wandb by default) otherwise fills the 200G home
+# quota over a multi-day training chain and breaks SLURM's TaskProlog for every user on the
+# cluster, not just new jobs of ours -- route it to beegfs instead.
+export WANDB_DIR=${WANDB_DIR:-/mnt/beegfs/frosa/cache/wandb}
+mkdir -p "${WANDB_DIR}"
 
 # Every resume reloads the base/checkpoint weights from scratch, each time re-emitting
 # transformers' `tqdm(..., desc="Loading weights")` bar (src: core_model_loading.py) into the
@@ -102,12 +111,12 @@ else
     --policy.setup_type="single UR5e robotic arm"
     --policy.control_mode="delta end-effector pose"
     --policy.image_keys='["observation.images.front","observation.images.gripper"]'
-    --policy.model_dtype=bfloat16
+    --policy.dtype=bfloat16
     --policy.num_flow_timesteps=8
     --policy.gradient_checkpointing=true
     --policy.freeze_embedding=true
     --policy.normalize_gripper=true
-    --policy.enable_lora_vlm=true
+    --policy.train_mode_vlm=lora
     --policy.push_to_hub=false
     --output_dir="${OUTPUT_DIR}"
     --job_name="${JOB_NAME}"
@@ -115,10 +124,10 @@ else
     --batch_size="${BATCH_SIZE}"
     --num_workers="${NUM_WORKERS}"
     --log_freq=20
-    --eval_freq=-1
+    --env_eval_freq=-1
     --save_checkpoint=true
     --save_freq="${SAVE_FREQ}"
-    --wandb.enable=true
+    --wandb.enable="${WANDB_ENABLE}"
     --wandb.project="${WANDB_PROJECT:-ur5e-finetune}"
     --wandb.disable_artifact=true
   )

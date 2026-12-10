@@ -18,6 +18,7 @@ import json
 import logging
 import os
 from collections import deque
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -28,6 +29,7 @@ from safetensors.torch import load_file
 from torch import Tensor, nn
 
 from lerobot.configs import FeatureType
+from lerobot.configs.policies import PreTrainedConfig
 from lerobot.policies.pretrained import PreTrainedPolicy, T
 from lerobot.policies.utils import log_model_loading_keys, populate_queues
 from lerobot.utils.constants import ACTION, OBS_STATE
@@ -44,8 +46,8 @@ else:
 
 from .action_head import VLAJEPAActionHead
 from .configuration_vla_jepa import VLAJEPAConfig
-from .demo_bank import DemoVideoBank, normalize_instruction
-from .demo_resampler import DemoResampler
+from .demo_bank import CosmosFeatureBank, DemoVideoBank, normalize_instruction
+from .demo_resampler import CosmosDemoAdapter, DemoResampler
 from .qwen_interface import Qwen3VLInterface
 from .world_model import ActionConditionedVideoPredictor
 
@@ -145,6 +147,23 @@ class VLAJEPAModel(nn.Module):
             self.demo_token_id = None
             self.demo_resampler = None
 
+        # PROVOLA end-to-end variant: frozen Cosmos-Reason2 caption-token states -> video adapter -> <|demo|>
+        if config.use_demo and config.demo_encoder == "cosmos":
+            self.demo_token_id = self.qwen.processor.tokenizer.convert_tokens_to_ids(config.demo_token)
+            embed_weight = self.qwen.model.get_input_embeddings().weight
+            self.demo_adapter = CosmosDemoAdapter(
+                in_dim=config.demo_feature_dim,
+                out_dim=self.qwen.model.config.hidden_size,
+                num_tokens=config.demo_num_tokens,
+                dim=config.demo_adapter_dim,
+                depth=config.demo_resampler_depth,
+                num_heads=config.demo_resampler_num_heads,
+                max_len=config.demo_feature_max_len,
+                embed_rms=embed_weight.detach().float().pow(2).mean().sqrt().item(),
+            )
+        else:
+            self.demo_adapter = None
+
         # Demo-text contrastive loss: projection head on the mean demo token, learned temperature.
         # The text anchors are built by build_demo_text_anchors() (training only).
         if use_vjepa_demo and config.demo_contrastive_weight > 0:
@@ -160,6 +179,12 @@ class VLAJEPAModel(nn.Module):
 
         if config.freeze_qwen:
             self.qwen.requires_grad_(False)
+        if config.demo_train_adapter_only:
+            # Stage 1 of the cosmos variant: only the video adapter learns; the language-trained VLA is fixed.
+            if self.demo_adapter is None:
+                raise ValueError("demo_train_adapter_only=True needs demo_encoder='cosmos'.")
+            self.requires_grad_(False)
+            self.demo_adapter.requires_grad_(True)
 
         # Build prompt placeholders.
         # Use the encoder's actual tubelet_size when available (world model enabled),
@@ -283,6 +308,13 @@ class VLAJEPAModel(nn.Module):
             raise ValueError("conditioning uses a demo video but a sample has no 'demo'.")
         if self.config.demo_encoder == "qwen_video":
             return "", demos, None
+        if self.config.demo_encoder == "cosmos":
+            device = next(self.demo_adapter.parameters()).device
+            feats = torch.from_numpy(np.stack([d[0] for d in demos])).to(device)  # [B, L, D_c]
+            lengths = torch.tensor([d[1] for d in demos], device=device)
+            pad_mask = torch.arange(feats.shape[1], device=device)[None] >= lengths[:, None]
+            demo_embeds = self.demo_adapter(feats, pad_mask)  # [B, K, H]
+            return self.config.demo_token * self.config.demo_num_tokens, None, demo_embeds
 
         frames = np.stack([d[0] for d in demos]).transpose(0, 1, 4, 2, 3)  # [B, T, 3, S, S]
         pixels = self.video_processor(videos=list(frames), return_tensors="pt")["pixel_values_videos"].to(
@@ -469,6 +501,7 @@ class VLAJEPAModel(nn.Module):
         action_is_pad: Tensor | None = None,
         demos: list[tuple[np.ndarray, float]] | None = None,
         demo_labels: list[int] | None = None,
+        distill_target: Tensor | None = None,
         reduction: str = "mean",
     ) -> dict[str, Tensor]:
         """Native forward: Qwen encode → optional world-model loss → optional action-head loss.
@@ -483,6 +516,13 @@ class VLAJEPAModel(nn.Module):
         if self.demo_proj is not None and demo_embeds is not None and self.demo_text_anchors.numel():
             labels = torch.tensor(demo_labels, device=demo_embeds.device, dtype=torch.long)
             demo_outputs = self._demo_text_contrastive(demo_embeds, labels)
+        if distill_target is not None:
+            # Normalised MSE to the language-conditioned teacher's <|embodied_action|> states (action-head input).
+            s_tok, t_tok = embodied_action_tokens.float(), distill_target.float()
+            per_sample = ((s_tok - t_tok) ** 2).mean(dim=(1, 2)) / t_tok.pow(2).mean().clamp_min(1e-6)
+            distill = per_sample if reduction == "none" else per_sample.mean()
+            demo_outputs["demo_distill_loss"] = distill * self.config.demo_distill_weight
+            demo_outputs["demo_distill_cos"] = F.cosine_similarity(s_tok, t_tok, dim=-1).mean().detach()
 
         if self.config.enable_world_model and videos is not None:
             wm_loss = self._world_model_loss(videos, action_tokens, reduction=reduction)
@@ -556,7 +596,21 @@ class VLAJEPAPolicy(PreTrainedPolicy):
         self.model = VLAJEPAModel(config)
 
         self.demo_bank = None
-        if config.use_demo:
+        if config.use_demo and config.demo_encoder == "cosmos":
+            if config.demo_task_map_path is None:
+                raise ValueError("conditioning uses a demo: set `demo_task_map_path`.")
+            self.demo_bank = CosmosFeatureBank(
+                config.demo_feature_dir, config.demo_task_map_path, config.demo_feature_key,
+                num_eval_per_task=config.demo_num_eval_per_task,
+            )
+            # Standardisation stats of the adapter input from the training demos of the dataset's tasks
+            # (overwritten by the checkpoint's buffers when a trained adapter is loaded).
+            if (dataset_meta := kwargs.get("dataset_meta")) is not None:
+                folders = sorted({self.demo_bank.task_folder(n) for n in (str(t) for t in dataset_meta.tasks.index)})
+                x = torch.from_numpy(self.demo_bank.train_matrix(folders))
+                self.model.demo_adapter.set_feature_stats(x.mean(0), x.std(0))
+                logging.info(f"cosmos demo adapter: feature stats from {len(x)} tokens of {len(folders)} tasks")
+        elif config.use_demo:
             if config.demo_root is None or config.demo_task_map_path is None:
                 raise ValueError("conditioning uses a demo: set `demo_root` and `demo_task_map_path`.")
             self.demo_bank = DemoVideoBank(
@@ -627,6 +681,13 @@ class VLAJEPAPolicy(PreTrainedPolicy):
         """At test time only, if VLA_JEPA_DEMO_SAVE_DIR is set, save the demo frames given to the model."""
         save_root = os.environ.get("VLA_JEPA_DEMO_SAVE_DIR")
         if not save_root:
+            return
+        if self.config.demo_encoder == "cosmos":  # features, not frames: log which demo was used
+            self._saved_demo_count = getattr(self, "_saved_demo_count", 0) + 1
+            info = dict(self.demo_bank.last_sample or {}, instruction=instruction)
+            Path(save_root).mkdir(parents=True, exist_ok=True)
+            with open(Path(save_root) / "demos.jsonl", "a") as f:
+                f.write(json.dumps({"episode": self._saved_demo_count, **info}) + "\n")
             return
         self._saved_demo_count = getattr(self, "_saved_demo_count", 0) + 1
         info = dict(self.demo_bank.last_sample or {})
@@ -742,11 +803,30 @@ class VLAJEPAPolicy(PreTrainedPolicy):
 
     # ---- LeRobot Policy Interface ----
 
+    def _distill_teacher(self) -> VLAJEPAModel:
+        """Frozen language-conditioned VLA-JEPA, loaded at the first training step and kept outside the
+        module tree (not saved, not wrapped by DDP, no gradients)."""
+        teacher = self.__dict__.get("_teacher")
+        if teacher is None:
+            path = self.config.demo_distill_teacher_path
+            t_cfg = PreTrainedConfig.from_pretrained(path)
+            t_cfg.enable_world_model = False  # only the Qwen pass is needed
+            t_cfg.device = str(next(self.parameters()).device)
+            teacher = VLAJEPAPolicy.from_pretrained(path, config=t_cfg).model
+            teacher.to(next(self.parameters()).device).eval().requires_grad_(False)
+            self.__dict__["_teacher"] = teacher
+            logging.info(f"demo distillation teacher loaded from {path}")
+        return teacher
+
     def forward(self, batch: dict[str, Tensor], reduction: str = "mean") -> tuple[Tensor, dict]:
         """LeRobot train forward: convert → native forward → aggregate losses."""
-        native_output = self.model.forward(
-            **self._prepare_model_inputs(batch, training=True), reduction=reduction
-        )
+        inputs = self._prepare_model_inputs(batch, training=True)
+        if self.config.demo_distill_weight > 0:
+            with torch.no_grad():
+                inputs["distill_target"], _, _ = self._distill_teacher()._encode_qwen(
+                    inputs["images"], inputs["instructions"], None, need_action_tokens=False
+                )
+        native_output = self.model.forward(**inputs, reduction=reduction)
 
         ref = next(iter(native_output.values()))
         zero = torch.zeros_like(ref)
@@ -754,6 +834,7 @@ class VLAJEPAPolicy(PreTrainedPolicy):
             native_output.get("action_loss", zero)
             + native_output.get("wm_loss", zero)
             + native_output.get("demo_contrastive_loss", zero)
+            + native_output.get("demo_distill_loss", zero)
         )
         logs = {k: v.detach().mean().item() for k, v in native_output.items()}
         logs["loss"] = total_loss.detach().mean().item()

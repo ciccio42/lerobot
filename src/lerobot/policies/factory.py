@@ -19,6 +19,7 @@ from __future__ import annotations
 import importlib
 import inspect
 import logging
+import os
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, TypedDict, Unpack
@@ -299,6 +300,15 @@ def make_policy(
 
     if rename_map:
         features = {rename_map.get(key, key): feature for key, feature in features.items()}
+
+    # Opt-in ablation (Interleaved-WAM, camera-gripper on/off): LEROBOT_DROP_INPUT_FEATURES="observation.images.image2"
+    # removes dataset features from the policy inputs of a NEW policy (the saved config then never lists them, so
+    # the same key coming from the env at eval time is ignored by the policy). Applied on resume too (cfg.input_features
+    # already set), so the dataset-vs-policy camera check below sees the same cameras as at the fresh start.
+    _drop = [k.strip() for k in os.environ.get("LEROBOT_DROP_INPUT_FEATURES", "").split(",") if k.strip()]
+    if _drop:
+        logging.warning(f"LEROBOT_DROP_INPUT_FEATURES: dropping {_drop} from the policy input features")
+        features = {key: ft for key, ft in features.items() if key not in _drop}
 
     cfg.output_features = {key: ft for key, ft in features.items() if ft.type is FeatureType.ACTION}
     if not cfg.input_features:

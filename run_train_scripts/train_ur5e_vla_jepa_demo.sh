@@ -42,8 +42,17 @@ DATASET_NAME=${DATASET_NAME:-ur5e_pick_place_delta_removed_0_5_10_15}
 DATASET_REPO_ID=${DATASET_REPO_ID:-local/${DATASET_NAME}}
 DATASET_ROOT=${DATASET_ROOT:-/mnt/beegfs/frosa/Multi-Task-LFD-Framework/repo/open_x_embodiment/datasets/${DATASET_NAME}_lerobot}
 PRETRAINED_PATH=${PRETRAINED_PATH:-lerobot/VLA-JEPA-Pretrain}
+# Modules re-initialised when loading PRETRAINED_PATH (action/state heads of the generic pretrain). Set
+# REINIT_MODULES='[]' when starting from a checkpoint already trained on this robot (e.g. the cosmos variant).
+REINIT_MODULES=${REINIT_MODULES:-'["model.action_model.action_encoder", "model.action_model.action_decoder", "model.action_model.state_encoder"]'}
+# Extra --policy.* arguments, word-split (e.g. the cosmos encoder options, see run_train_scripts/launch_cosmos_demo.sh).
+EXTRA_POLICY_ARGS=${EXTRA_POLICY_ARGS:-}
+# COLOR_AUG=0 drops the hue and saturation jitter from the image augmentation (keeps brightness, contrast,
+# sharpness, affine): the task depends on the box colour, and hue +-0.05 / saturation 0.5-1.5 blur it.
+COLOR_AUG=${COLOR_AUG:-1}
+AUG_TAG=$([ "${COLOR_AUG}" = "0" ] && echo "_nocoloraug")
 CON_TAG=$([ "${CONTRASTIVE_WEIGHT}" != "0.0" ] && [ "${CONTRASTIVE_WEIGHT}" != "0" ] && echo "_con${CONTRASTIVE_WEIGHT}")
-JOB_NAME=${JOB_NAME:-ur5e_vla_jepa_${CONDITIONING}_${DEMO_ENCODER}${CON_TAG}_${DATASET_NAME}}
+JOB_NAME=${JOB_NAME:-ur5e_vla_jepa_${CONDITIONING}_${DEMO_ENCODER}${CON_TAG}${AUG_TAG}_${DATASET_NAME}}
 OUTPUT_DIR=${OUTPUT_DIR:-outputs/${JOB_NAME}}
 NUM_EPOCHS=${NUM_EPOCHS:-10}
 BATCH_SIZE=${BATCH_SIZE:-4}
@@ -52,6 +61,11 @@ NUM_WORKERS=${NUM_WORKERS:-8}
 
 export HF_HOME=${HF_HOME:-/mnt/beegfs/frosa/checkpoint_save_folder/checkpoint_save_folder}
 export HUGGINGFACE_HUB_CACHE=${HUGGINGFACE_HUB_CACHE:-"${HF_HOME}/hub"}
+# wandb's local run data (~/.local/share/wandb by default) otherwise fills the 200G home
+# quota over a multi-day training chain and breaks SLURM's TaskProlog for every user on the
+# cluster, not just new jobs of ours -- route it to beegfs instead.
+export WANDB_DIR=${WANDB_DIR:-/mnt/beegfs/frosa/cache/wandb}
+mkdir -p "${WANDB_DIR}"
 mkdir -p "${HUGGINGFACE_HUB_CACHE}"
 export HF_HUB_DISABLE_PROGRESS_BARS=1
 # Unauthenticated Hub requests from 4 ranks at startup caused NCCL hangs in the pi0.5 runs.
@@ -67,6 +81,11 @@ TOTAL_FRAMES=$(python -c "import json; print(json.load(open('${DATASET_ROOT}/met
 SAVE_FREQ=$(( (TOTAL_FRAMES + BATCH_SIZE * NUM_PROCESSES - 1) / (BATCH_SIZE * NUM_PROCESSES) ))
 STEPS=$(( NUM_EPOCHS * SAVE_FREQ ))
 echo "Session ${JOB_NAME}: ${TOTAL_FRAMES} frames, effective batch $((BATCH_SIZE * NUM_PROCESSES)) -> ${SAVE_FREQ} steps/epoch, ${NUM_EPOCHS} epochs = ${STEPS} steps"
+
+AUG_ARGS=()
+if [ "${COLOR_AUG}" = "0" ]; then
+  AUG_ARGS=(--dataset.image_transforms.tfs='{"brightness": {"weight": 1.0, "type": "ColorJitter", "kwargs": {"brightness": [0.8, 1.2]}}, "contrast": {"weight": 1.0, "type": "ColorJitter", "kwargs": {"contrast": [0.8, 1.2]}}, "sharpness": {"weight": 1.0, "type": "SharpnessJitter", "kwargs": {"sharpness": [0.5, 1.5]}}, "affine": {"weight": 1.0, "type": "RandomAffine", "kwargs": {"degrees": [-5.0, 5.0], "translate": [0.05, 0.05]}}}')
+fi
 
 RESUME_CONFIG="${OUTPUT_DIR}/checkpoints/last/pretrained_model/train_config.json"
 
@@ -87,10 +106,11 @@ else
     --dataset.root="${DATASET_ROOT}"
     --dataset.video_backend=pyav
     --dataset.image_transforms.enable=true
+    "${AUG_ARGS[@]}"
     --policy.path="${PRETRAINED_PATH}"
     --policy.repo_id=local/${JOB_NAME}
     --policy.device=cuda
-    --policy.reinit_modules='["model.action_model.action_encoder", "model.action_model.action_decoder", "model.action_model.state_encoder"]'
+    --policy.reinit_modules="${REINIT_MODULES}"
     --policy.push_to_hub=false
     --policy.conditioning="${CONDITIONING}"
     --policy.demo_encoder="${DEMO_ENCODER}"
@@ -100,6 +120,7 @@ else
     --policy.demo_root="${DEMO_ROOT}"
     --policy.demo_task_map_path="${DEMO_TASK_MAP}"
     --rename_map='{"observation.images.front":"observation.images.exterior_1_left","observation.images.gripper":"observation.images.exterior_2_left"}'
+    ${EXTRA_POLICY_ARGS}
     --output_dir="${OUTPUT_DIR}"
     --job_name="${JOB_NAME}"
     --steps="${STEPS}"
@@ -107,10 +128,10 @@ else
     --batch_size="${BATCH_SIZE}"
     --num_workers="${NUM_WORKERS}"
     --log_freq=20
-    --eval_freq=-1
+    --env_eval_freq=-1
     --save_checkpoint=true
     --save_freq="${SAVE_FREQ}"
-    --wandb.enable=true
+    --wandb.enable="${WANDB_ENABLE:-true}"
     --wandb.project="${WANDB_PROJECT:-ur5e-finetune}"
     --wandb.disable_artifact=true
   )
@@ -125,9 +146,9 @@ resubmit_if_progressed() {
   if [ "${step_after}" -gt "${STEP_BEFORE}" ] && [ "${step_after}" -lt "${STEPS}" ]; then
     echo "Progressed ${STEP_BEFORE} -> ${step_after} (target ${STEPS} not yet reached) — submitting the next chain job"
     CONDITIONING="${CONDITIONING}" DEMO_ENCODER="${DEMO_ENCODER}" DATASET_NAME="${DATASET_NAME}" \
-      CONTRASTIVE_WEIGHT="${CONTRASTIVE_WEIGHT}" \
+      CONTRASTIVE_WEIGHT="${CONTRASTIVE_WEIGHT}" COLOR_AUG="${COLOR_AUG}" \
       JOB_NAME="${JOB_NAME}" OUTPUT_DIR="${OUTPUT_DIR}" NUM_EPOCHS="${NUM_EPOCHS}" \
-      sbatch --job-name=vjepa_demo "${SCRIPT_PATH}" || echo "Self-resubmission failed (possibly at the cluster's MaxSubmit cap) — needs manual or external resubmission"
+      sbatch --partition="${SLURM_JOB_PARTITION:-gpuq}" --job-name=vjepa_demo "${SCRIPT_PATH}" || echo "Self-resubmission failed (possibly at the cluster's MaxSubmit cap) — needs manual or external resubmission"
   elif [ "${step_after}" -ge "${STEPS}" ]; then
     echo "Reached target step ${STEPS} — chain complete"
   else

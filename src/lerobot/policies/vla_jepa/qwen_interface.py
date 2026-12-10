@@ -65,7 +65,7 @@ class Qwen3VLInterface(torch.nn.Module):
         embodied_action_token_id = tokenizer.convert_tokens_to_ids(embodied_action_token)
 
         # Added last so the ids above (and the checkpoint's embedding rows) are unchanged.
-        if self.config.use_demo and self.config.demo_encoder == "vjepa":
+        if self.config.use_demo and self.config.demo_encoder in ("vjepa", "cosmos"):
             if self.config.demo_token not in tokenizer.get_vocab():
                 tokenizer.add_tokens([self.config.demo_token], special_tokens=True)
 

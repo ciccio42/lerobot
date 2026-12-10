@@ -27,12 +27,16 @@ POLL=${POLL:-120}
 SHARDS=()
 for m in ${MODELS}; do
   for s in ${SUITES}; do
-    for ((a = 0; a < ${N_TASKS[$s]}; a += ${SHARD[$m]})); do
-      b=$((a + ${SHARD[$m]})); [ $b -gt ${N_TASKS[$s]} ] && b=${N_TASKS[$s]}
+    sz=${SHARD[$m]:-${SHARD_DEFAULT:-150}}  # other models (pi05_nas5, lpi0_*): SHARD_DEFAULT variants per shard
+    for ((a = 0; a < ${N_TASKS[$s]}; a += sz)); do
+      b=$((a + sz)); [ $b -gt ${N_TASKS[$s]} ] && b=${N_TASKS[$s]}
       SHARDS+=("$m $s $a $b")
     done
   done
 done
+# SHARD_LIST (optional): explicit "model suite start end" lines, one per shard, replacing the grid above
+# (e.g. to split shards that keep hitting the 7 h walltime)
+[ -n "${SHARD_LIST:-}" ] && mapfile -t SHARDS < <(echo "${SHARD_LIST}" | sed '/^ *$/d')
 echo "$(date '+%F %T') ${#SHARDS[@]} shards"
 
 declare -A JOB TRIES

@@ -183,3 +183,13 @@ eval_logs/
 *out
 colosseum/
 analysis/
+
+### Local (fork) ###
+# backups of edited files and retired one-off scripts (kept on disk, not versioned)
+_local_archive/
+*.bak
+*.bak_*
+*.orig
+*.rej
+slurm_logs/
+__pycache__/

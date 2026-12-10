@@ -153,6 +153,24 @@ class VLAJEPAConfig(PreTrainedConfig):
     # significant factor first, e.g. {"color": 4, "bin": 4} -> color = id // 4, bin = id % 4.
     demo_task_factors: dict[str, int] | None = None
 
+    # ---- "cosmos" demo encoder (PROVOLA end-to-end variant) ----
+    # Frozen Cosmos-Reason2 hidden states of the demo caption tokens, pre-extracted by
+    # analysis/cosmos_demo_features/extract_cosmos_features.py (one task_XX_trajNNN.npz per demo), are
+    # mapped by CosmosDemoAdapter to `demo_num_tokens` <|demo|> embeddings that replace the instruction.
+    demo_feature_dir: str | None = None
+    demo_feature_key: str = "ans_24"  # caption-token states at Cosmos layer 24
+    demo_feature_dim: int = 4096
+    demo_feature_max_len: int = 32
+    demo_adapter_dim: int = 1024
+    # Distillation from a frozen language-conditioned VLA-JEPA (same images, ground-truth instruction):
+    # normalised MSE between the student's and the teacher's <|embodied_action|> hidden states, i.e. the
+    # demo tokens must make the policy condition the action head as the instruction would. The teacher
+    # is loaded lazily, at the first training step, and is never saved with the checkpoint.
+    demo_distill_weight: float = 0.0
+    demo_distill_teacher_path: str | None = None
+    # Stage 1: train only the demo adapter (everything else frozen). Stage 2: False (joint training).
+    demo_train_adapter_only: bool = False
+
     resize_images_to: tuple[int, int] | None = None
     # Gripper post-processing from the starVLA LIBERO eval loop. Off by default: only correct for
     # LIBERO's action convention, and pins the gripper to a constant when its physical range is not
@@ -216,8 +234,12 @@ class VLAJEPAConfig(PreTrainedConfig):
             )
         if self.conditioning not in ("language", "demo", "both"):
             raise ValueError(f"`conditioning` must be 'language', 'demo' or 'both', got {self.conditioning!r}.")
-        if self.demo_encoder not in ("vjepa", "qwen_video"):
-            raise ValueError(f"`demo_encoder` must be 'vjepa' or 'qwen_video', got {self.demo_encoder!r}.")
+        if self.demo_encoder not in ("vjepa", "qwen_video", "cosmos"):
+            raise ValueError(f"`demo_encoder` must be 'vjepa', 'qwen_video' or 'cosmos', got {self.demo_encoder!r}.")
+        if self.use_demo and self.demo_encoder == "cosmos" and self.demo_feature_dir is None:
+            raise ValueError("demo_encoder='cosmos' needs `demo_feature_dir`.")
+        if self.demo_distill_weight > 0 and self.demo_distill_teacher_path is None:
+            raise ValueError("`demo_distill_weight` > 0 needs `demo_distill_teacher_path`.")
         if self.demo_image_size is None:
             self.demo_image_size = 256 if self.demo_encoder == "vjepa" else 224
 
